@@ -2695,6 +2695,14 @@ function formatGoogleLocationEventSummary(change = {}, t, wanStatus = []) {
   const entries = Object.entries(change.countries || {})
     .filter(([, location]) => location?.ok && location.countryCode);
   if (!entries.length) return t('googleLocationEventSummary');
+  if (change.youtubeRegion?.source === 'youtube-web') {
+    const countries = entries.map(([id, value]) => (
+      `${wanDisplayName(id, wanStatus, value.label) || id.toUpperCase()}: ${value.countryCode}`
+    )).join(' · ');
+    return t('googleYoutubeRegionEvent')
+      .replace('{countries}', countries)
+      .replace('{expected}', change.preferredCountryCode || t('unknown'));
+  }
   const expected = change.preferredCountryName
     || change.preferredCountryCode
     || t('unknown');
@@ -2952,6 +2960,7 @@ function PublicNetworkStatus({ t, data, compact = false }) {
   const routing = data.routing || {};
   const googleLocation = data.googleLocation || {};
   const wanStatus = routing.wanStatus || [];
+  const youtubeCountries = (googleLocation.youtubeRegion?.wans || []).filter((wan) => wan.ok && wan.countryCode);
   const lastRecoveredOutage = (data.events || []).find(
     (event) => event.type === 'recovery' && event.startedAt && event.endedAt,
   );
@@ -2989,6 +2998,13 @@ function PublicNetworkStatus({ t, data, compact = false }) {
                   ? ` · ${t('googleWanLocationAlternative')}`
                   : ''}
               </b>
+            </span>
+          ) : null}
+          {youtubeCountries.length ? (
+            <span>
+              {t('googleYoutubeRegionTitle')}: <b>{youtubeCountries.map((wan) => (
+                `${wanDisplayName(wan.id, wanStatus) || wan.id.toUpperCase()}: ${wan.countryCode}`
+              )).join(' · ')}</b>
             </span>
           ) : null}
           {viewer.connectionType ? <span>{t('connectionType')}: <b>{viewer.connectionType}</b></span> : null}

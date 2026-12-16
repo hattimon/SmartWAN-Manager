@@ -1,6 +1,6 @@
 {
   "name": "asus-smartwan-manager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "EN: Local SmartWAN and Dual WAN panel for ASUS RT-N18U. PL: Lokalny panel SmartWAN i Dual WAN dla ASUS RT-N18U.",
   "private": true,
   "type": "module",

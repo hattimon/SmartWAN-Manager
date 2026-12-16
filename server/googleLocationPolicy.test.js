@@ -3,19 +3,24 @@ import assert from 'node:assert/strict';
 import {
   automaticSwitchAllowed,
   buildLocationDecisionProbes,
-  buildLastConfirmedLocationProbes,
   buildGoogleLocationPublicStatus,
   chooseTargetWan,
   detectedCountryChanges,
   googleLocationEventSignature,
+  geoIpReaderAuthorized,
+  googleLocationEvidenceSnapshot,
   googleRoutingAction,
   googleRoutingMatches,
   normalizePolicy,
   parseGoogleReverseGeocode,
+  publicIpForGoogleMeasurement,
   restoreGoogleBaselineRules,
   shouldRecordGoogleLocationEvent,
 } from './googleLocationPolicy.js';
+import { createHash } from 'node:crypto';
 import { googleYoutubeGeminiCidrs } from '../src/dualWanRuleTemplates.js';
+import { observeGoogleRecovery } from './googleLocationRecovery.js';
+import { evaluateYoutubeRegion, youtubeRegionFromPage } from './googleServiceRegion.js';
 
 test('parses the country and city from a Google reverse-geocoding response', () => {
   const location = parseGoogleReverseGeocode({
@@ -133,13 +138,15 @@ test('never adds temporary Google rules when both WANs match the expected countr
     routingMatchesTarget: false,
     hasTargetWan: true,
   }), 'none');
-  assert.equal(googleRoutingAction({
+  const active = {
     enabled: true,
     allWansMatchExpectedCountry: true,
     temporaryRoutingActive: true,
     routingMatchesTarget: true,
     hasTargetWan: true,
-  }), 'restore');
+  };
+  assert.equal(googleRoutingAction(active), 'none');
+  assert.equal(googleRoutingAction({ ...active, restorationReady: true }), 'restore');
 });
 
 test('does not reroute Google when one WAN location measurement timed out', () => {
@@ -181,14 +188,14 @@ test('uses the last successful location for API quota exhaustion but not for a t
   assert.equal(probes[1].countryCode, undefined);
 });
 
-test('last confirmed matching locations may restore but never create temporary Google routing', () => {
+test('cached matching locations cannot restore or create temporary Google routing', () => {
   const cached = {
     wan0: { countryCode: 'PL', countryName: 'Poland' },
     wan1: { countryCode: 'PL', countryName: 'Poland' },
   };
-  const lastConfirmed = buildLastConfirmedLocationProbes([
+  const lastConfirmed = buildLocationDecisionProbes([
     { id: 'wan0', ok: true, countryCode: 'PL' },
-    { id: 'wan1', ok: false, errorCategory: 'transport', error: 'timeout' },
+    { id: 'wan1', ok: false, errorCategory: 'api_quota', error: 'quota' },
   ], cached);
   const allMatch = lastConfirmed.every((probe) => probe.ok && probe.countryCode === 'PL');
 
@@ -196,12 +203,13 @@ test('last confirmed matching locations may restore but never create temporary G
   assert.equal(lastConfirmed[1].reusedLastKnown, true);
   assert.equal(googleRoutingAction({
     enabled: true,
-    measurementComplete: true,
+    measurementComplete: false,
     allWansMatchExpectedCountry: allMatch,
     temporaryRoutingActive: true,
     routingMatchesTarget: true,
     hasTargetWan: true,
-  }), 'restore');
+    restorationReady: true,
+  }), 'none');
   assert.equal(googleRoutingAction({
     enabled: true,
     measurementComplete: false,
@@ -210,6 +218,112 @@ test('last confirmed matching locations may restore but never create temporary G
     routingMatchesTarget: false,
     hasTargetWan: true,
   }), 'none');
+});
+
+const recoveryStart = Date.parse('2026-12-16T04:43:07Z');
+
+test('reads the YouTube web country from its runtime configuration', () => {
+  assert.equal(youtubeRegionFromPage('<script>ytcfg.set({"HL":"pl","GL":"RU"});</script>'), 'RU');
+  assert.equal(youtubeRegionFromPage('<script>ytcfg.set({\n"HL":"pl","GL":"PL"\n});</script>'), 'PL');
+  assert.equal(youtubeRegionFromPage('<script>window.region={"GL":"RU"};</script>'), '');
+  assert.equal(youtubeRegionFromPage('<script>ytcfg.set({"GL":"invalid"});</script>'), '');
+});
+
+test('with both Google API results in PL, verified YouTube RU on eDial can activate Starlink', () => {
+  const policy = { preferredCountryCode: 'PL', preferredWan: 'auto' };
+  const youtube = [
+    { id: 'wan0', ifname: 'vlan3', ok: true, countryCode: 'PL' },
+    { id: 'wan1', ifname: 'vlan2', ok: true, countryCode: 'RU' },
+  ];
+  assert.deepEqual(evaluateYoutubeRegion(youtube, 'PL'), { complete: true, mismatch: true, matches: false });
+  assert.equal(chooseTargetWan(policy, youtube, '').targetWan, 'wan0');
+  assert.equal(googleRoutingAction({
+    enabled: true, measurementComplete: true, allWansMatchExpectedCountry: false,
+    temporaryRoutingActive: false, routingMatchesTarget: false, hasTargetWan: true,
+  }), 'apply');
+  assert.equal(evaluateYoutubeRegion([youtube[0], { ...youtube[1], ok: false }], 'PL').mismatch, false);
+  assert.equal(evaluateYoutubeRegion([youtube[0], { ...youtube[1], ifname: 'vlan3' }], 'PL').mismatch, false);
+});
+
+function measuredPair(hours, secondWan = {}) {
+  const detectedAt = new Date(recoveryStart + hours * 3_600_000).toISOString();
+  return [
+    { id: 'wan0', ifname: 'vlan3', countryCode: 'PL', ok: true, detectedAt, publicIp: '1.2.3.4' },
+    { id: 'wan1', ifname: 'vlan2', countryCode: 'PL', ok: true, detectedAt, publicIp: '2.3.4.5', ...secondWan },
+  ];
+}
+
+function activeRecoveryPolicy(recoverySettings) {
+  return normalizePolicy({
+    enabled: true,
+    preferredCountryCode: 'PL',
+    temporaryRoutingActive: true,
+    recoverySettings,
+  });
+}
+
+test('restoration needs both the configured sample count and observed duration across restarts', () => {
+  let policy = activeRecoveryPolicy();
+  for (const hour of [0, 1, 2]) {
+    const recovery = observeGoogleRecovery(policy, measuredPair(hour));
+    assert.equal(recovery.consecutive, hour + 1);
+    assert.equal(recovery.status, 'stabilizing');
+    policy = normalizePolicy(JSON.parse(JSON.stringify({ ...policy, recovery })));
+  }
+  const recovery = observeGoogleRecovery(policy, measuredPair(3));
+  assert.equal(recovery.consecutive, 4);
+  assert.equal(recovery.status, 'ready');
+  assert.equal(observeGoogleRecovery({ ...policy, recovery }, measuredPair(3)).consecutive, 4);
+});
+
+test('wrong country, missed checks, cached checks and WAN identity changes break recovery', () => {
+  const base = activeRecoveryPolicy();
+  const policy = { ...base, recovery: observeGoogleRecovery(base, measuredPair(0)) };
+  assert.equal(observeGoogleRecovery(policy, measuredPair(1, { countryCode: 'RU' })).consecutive, 0);
+  assert.equal(observeGoogleRecovery(policy, measuredPair(1, { reusedLastKnown: true })).consecutive, 0);
+  assert.equal(observeGoogleRecovery(policy, measuredPair(1, { ifname: 'vlan3' })).consecutive, 0);
+  assert.equal(observeGoogleRecovery(policy, measuredPair(1, { publicIp: '3.4.5.6' })).consecutive, 1);
+  assert.equal(observeGoogleRecovery(policy, measuredPair(3)).consecutive, 1);
+  assert.equal(observeGoogleRecovery(policy, measuredPair(0.5), { scheduled: false }).consecutive, 1);
+});
+
+test('manual confirmation is tied to the same recovery streak and a hold takes precedence', () => {
+  let policy = activeRecoveryPolicy({ minimumChecks: 2, stabilizationMinutes: 0, requireConfirmation: true });
+  policy = { ...policy, recovery: observeGoogleRecovery(policy, measuredPair(0)) };
+  const recovery = observeGoogleRecovery(policy, measuredPair(1));
+  assert.equal(recovery.status, 'awaiting_confirmation');
+  policy = { ...policy, recovery: { ...recovery, confirmation: { firstAt: recovery.firstAt } } };
+  assert.equal(observeGoogleRecovery(policy, measuredPair(2)).status, 'ready');
+  assert.equal(observeGoogleRecovery({
+    ...policy, recoverySettings: { ...policy.recoverySettings, hold: true },
+  }, measuredPair(2)).status, 'held');
+  assert.equal(observeGoogleRecovery(policy, measuredPair(2, { publicIp: '3.4.5.6' })).confirmation, null);
+});
+
+test('WAN evidence rejects stale and unbound IPs and the GeoIP reader exposes no secrets', () => {
+  const token = 'A'.repeat(43);
+  const ipEntry = {
+    ip: '1.2.3.4',
+    ifname: 'vlan3',
+    source: 'curl-source:https://api.ipify.org',
+    confirmedAt: new Date(recoveryStart).toISOString(),
+  };
+  const [wan] = measuredPair(0);
+  assert.equal(publicIpForGoogleMeasurement(wan, ipEntry, wan.detectedAt).publicIp, ipEntry.ip);
+  assert.deepEqual(publicIpForGoogleMeasurement(wan, { ...ipEntry, ifname: 'vlan2' }, wan.detectedAt), {});
+  assert.deepEqual(publicIpForGoogleMeasurement(wan, { ...ipEntry, source: 'panel:default-route' }, wan.detectedAt), {});
+  assert.deepEqual(publicIpForGoogleMeasurement(wan, ipEntry, measuredPair(1)[0].detectedAt), {});
+  const policy = normalizePolicy({
+    apiKey: 'secret-key',
+    integrationTokenHash: createHash('sha256').update(token).digest('hex'),
+    lastKnownLocations: { wan0: { ...wan, measurementSource: 'google-geolocation-ipv4+reverse-geocoding' } },
+  });
+  assert.equal(geoIpReaderAuthorized(policy, token), true);
+  assert.equal(geoIpReaderAuthorized(policy, 'B'.repeat(43)), false);
+  const snapshot = googleLocationEvidenceSnapshot(policy);
+  assert.equal(snapshot.lastKnownLocations.wan0.measuredAt, wan.detectedAt);
+  assert.equal(snapshot.regionalization.status, 'unverified');
+  assert.equal('apiKey' in snapshot || 'integrationTokenHash' in snapshot, false);
 });
 
 test('restores the exact pre-automation Google rules instead of deleting them', () => {

@@ -37,6 +37,19 @@ import {
   validateAiRoutingResponse,
 } from './dualWanRoutingGroups.js';
 
+const recoveryDefaults = {
+  minimumChecks: 3,
+  stabilizationMinutes: 180,
+  requireConfirmation: false,
+  hold: false,
+};
+const googleServiceNames = {
+  search: 'Google Search',
+  maps: 'Google Maps',
+  youtube: 'YouTube',
+  gemini: 'Gemini',
+};
+
 function downloadJson(filename, value) {
   const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -220,6 +233,9 @@ export default function DualWanServiceRouting({
   const [locationStatus, setLocationStatus] = useState('');
   const [manualLocationSource, setManualLocationSource] = useState('');
   const [locationReportCopyStatus, setLocationReportCopyStatus] = useState('');
+  const [checkedGoogleServices, setCheckedGoogleServices] = useState({});
+  const [confirmedWanIp, setConfirmedWanIp] = useState('');
+  const [geoIpToken, setGeoIpToken] = useState('');
 
   useEffect(() => {
     let cancelled = false;
@@ -462,9 +478,13 @@ export default function DualWanServiceRouting({
     setLocationBusy(true);
     try {
       const saved = await api.put('/api/router/dualwan/google-location-policy', {
-        ...locationPolicy,
+        enabled: locationPolicy.enabled,
         preferredCountryCode: country.code,
         preferredCountryName: country.localName,
+        preferredWan: locationPolicy.preferredWan,
+        intervalMinutes: locationPolicy.intervalMinutes,
+        sources: locationPolicy.sources,
+        recoverySettings: locationPolicy.recoverySettings,
         apiKey: locationPolicy.apiKey,
         clearApiKey,
       });
@@ -489,11 +509,113 @@ export default function DualWanServiceRouting({
         lastKnownLocations: result.lastKnownLocations || current.lastKnownLocations,
         lastCheckAt: result.checkedAt,
         nextCheckAt: result.nextCheckAt,
+        recovery: result.recovery || current.recovery,
+        lastAppliedWan: result.lastAppliedWan,
+        temporaryRoutingActive: result.temporaryRoutingActive,
+        youtubeRegion: result.youtubeRegion,
+      }));
+      setCheckedGoogleServices({});
+      setConfirmedWanIp('');
+      setLocationStatus(result.applied ? 'applied' : 'checked');
+      setError('');
+    } catch (checkError) {
+      setError(checkError.message);
+    } finally {
+      setLocationBusy(false);
+    }
+  };
+
+  const recovery = locationPolicy.recovery;
+  const recoverySettings = locationPolicy.recoverySettings || recoveryDefaults;
+  const verificationWan = locationPolicy.temporaryRoutingActive
+    ? ({ wan0: 'wan1', wan1: 'wan0' }[locationPolicy.lastAppliedWan] || '')
+    : '';
+  const verificationLabel = verificationWan === 'wan0' ? primaryLabel : secondaryLabel;
+  const verificationIp = locationPolicy.lastKnownLocations?.[verificationWan]?.publicIp;
+
+  const checkYouTube = async () => {
+    setLocationBusy(true);
+    try {
+      const result = await api.post('/api/router/dualwan/google-location-policy/check-youtube');
+      setLocationPolicy((current) => ({
+        ...current,
+        youtubeRegion: result.youtubeRegion,
+        recovery: result.recovery,
+        lastAppliedWan: result.lastAppliedWan,
+        temporaryRoutingActive: result.temporaryRoutingActive,
       }));
       setLocationStatus(result.applied ? 'applied' : 'checked');
       setError('');
     } catch (checkError) {
       setError(checkError.message);
+    } finally {
+      setLocationBusy(false);
+    }
+  };
+
+  const setRecoverySetting = (key, value) => {
+    setLocationPolicy((current) => ({
+      ...current,
+      recoverySettings: { ...recoveryDefaults, ...current.recoverySettings, [key]: value },
+    }));
+  };
+
+  const refreshGoogleStatus = async () => {
+    setLocationBusy(true);
+    try {
+      const saved = await api.get('/api/router/dualwan/google-location-policy');
+      setLocationPolicy((current) => ({
+        ...current,
+        recovery: saved.recovery,
+        lastResult: saved.lastResult,
+        lastKnownLocations: saved.lastKnownLocations,
+        lastCheckAt: saved.lastCheckAt,
+        nextCheckAt: saved.nextCheckAt,
+        lastAppliedWan: saved.lastAppliedWan,
+        temporaryRoutingActive: saved.temporaryRoutingActive,
+        youtubeRegion: saved.youtubeRegion,
+        integrationConfigured: saved.integrationConfigured,
+      }));
+      setCheckedGoogleServices({});
+      setConfirmedWanIp('');
+      setError('');
+    } catch (refreshError) {
+      setError(refreshError.message);
+    } finally {
+      setLocationBusy(false);
+    }
+  };
+
+  const confirmRegionalization = async () => {
+    setLocationBusy(true);
+    try {
+      const saved = await api.post('/api/router/dualwan/google-location-policy/confirm-regionalization', {
+        firstAt: recovery?.firstAt,
+        wanId: verificationWan,
+        publicIp: confirmedWanIp.trim(),
+        services: Object.keys(googleServiceNames).filter((service) => checkedGoogleServices[service]),
+      });
+      setLocationPolicy((current) => ({ ...current, recovery: saved.recovery }));
+      setConfirmedWanIp('');
+      setCheckedGoogleServices({});
+      setError('');
+    } catch (confirmError) {
+      setError(confirmError.message);
+    } finally {
+      setLocationBusy(false);
+    }
+  };
+
+  const setGeoIpReader = async (enabled) => {
+    setLocationBusy(true);
+    setGeoIpToken('');
+    try {
+      const result = await api.post('/api/router/dualwan/google-location-policy/geoip-reader', { enabled });
+      setLocationPolicy((current) => ({ ...current, integrationConfigured: result.configured }));
+      setGeoIpToken(result.token || '');
+      setError('');
+    } catch (tokenError) {
+      setError(tokenError.message);
     } finally {
       setLocationBusy(false);
     }
@@ -511,7 +633,7 @@ export default function DualWanServiceRouting({
     return [{
       wanId,
       wanLabel: liveWan.label || (wanId === 'wan0' ? primaryLabel : secondaryLabel),
-      publicIp: liveWan.publicIp || '',
+      publicIp: location.publicIp || '',
       detectedCountry: location.countryName || location.countryCode,
       expectedCountry: locationPolicy.preferredCountryName || locationPolicy.preferredCountryCode,
     }];
@@ -1184,6 +1306,110 @@ export default function DualWanServiceRouting({
             </label>
           </div>
 
+          <div className="google-location-recovery">
+            <strong>{t('googleRecoveryTitle')}</strong>
+            <div className="google-location-policy-grid">
+              <label>
+                <span>{t('googleRecoveryMinimumChecks')}</span>
+                <input type="number" min="2" max="24" step="1"
+                  value={recoverySettings.minimumChecks}
+                  onChange={(event) => setRecoverySetting('minimumChecks', event.target.value)}
+                />
+              </label>
+              <label>
+                <span>{t('googleRecoveryMinutes')}</span>
+                <input type="number" min="0" max="1440" step="1"
+                  value={recoverySettings.stabilizationMinutes}
+                  onChange={(event) => setRecoverySetting('stabilizationMinutes', event.target.value)}
+                />
+              </label>
+            </div>
+            <label className="google-location-toggle">
+              <input type="checkbox" checked={recoverySettings.requireConfirmation}
+                onChange={(event) => setRecoverySetting('requireConfirmation', event.target.checked)}
+              />
+              {t('googleRecoveryRequireConfirmation')}
+            </label>
+            <label className="google-location-toggle">
+              <input type="checkbox" checked={recoverySettings.hold}
+                onChange={(event) => setRecoverySetting('hold', event.target.checked)}
+              />
+              {t('googleRecoveryHold')}
+            </label>
+            <small>{t('googleRecoveryDescription')}</small>
+            {recovery ? (
+              <small role="status">
+                {t(`googleRecovery_${recovery.status}`)}
+                {recovery.firstAt && recovery.status !== 'restored' ? ` · ${t('googleRecoveryProgress')
+                  .replace('{count}', recovery.consecutive)
+                  .replace('{date}', new Date(recovery.firstAt).toLocaleString())}` : ''}
+              </small>
+            ) : null}
+            <small>
+              {recovery?.confirmation
+                ? t('googleRecoveryVerified').replace(
+                  '{date}', new Date(recovery.confirmation.confirmedAt).toLocaleString(),
+                )
+                : t('googleRecoveryUnverified')}
+            </small>
+            {recovery?.stable && verificationWan && !recovery.confirmation ? (
+              <fieldset className="google-location-verification">
+                <legend>{t('googleRecoveryVerifyWan').replace('{wan}', verificationLabel)}</legend>
+                <small>{t('googleRecoveryVerifyInstructions')}</small>
+                {verificationIp ? (
+                  <>
+                    <label className="google-location-policy-grid">
+                      <span>{t('googleRecoveryObservedIp')}</span>
+                      <input type="text" inputMode="decimal" autoComplete="off"
+                        value={confirmedWanIp} onChange={(event) => setConfirmedWanIp(event.target.value)}
+                      />
+                    </label>
+                    <div className="button-row">
+                      {Object.entries(googleServiceNames).map(([id, name]) => (
+                        <label className="google-location-toggle" key={id}>
+                          <input type="checkbox" checked={Boolean(checkedGoogleServices[id])}
+                            onChange={(event) => setCheckedGoogleServices((current) => ({
+                              ...current, [id]: event.target.checked,
+                            }))}
+                          />
+                          {name}
+                        </label>
+                      ))}
+                    </div>
+                    <button type="button" className="routing-action" onClick={confirmRegionalization}
+                      disabled={locationBusy || confirmedWanIp.trim() !== verificationIp
+                        || !Object.keys(googleServiceNames).every((id) => checkedGoogleServices[id])}
+                    >
+                      <CheckCircle2 size={15} />{t('googleRecoveryConfirm')}
+                    </button>
+                  </>
+                ) : <small>{t('googleRecoveryMissingIp')}</small>}
+              </fieldset>
+            ) : null}
+            <div className="button-row">
+              <button type="button" className="routing-action" onClick={refreshGoogleStatus} disabled={locationBusy}>
+                {t('googleRecoveryRefresh')}
+              </button>
+            </div>
+          </div>
+
+          <details className="google-location-instructions">
+            <summary>{t('googleGeoIpReadAccess')}</summary>
+            <p>{t('googleGeoIpReadAccessCopy')}</p>
+            <code>/api/integrations/geoip/google-location</code>
+            <div className="button-row">
+              <button type="button" className="routing-action" disabled={locationBusy} onClick={() => setGeoIpReader(true)}>
+                {locationPolicy.integrationConfigured ? t('googleGeoIpRotateToken') : t('googleGeoIpCreateToken')}
+              </button>
+              {locationPolicy.integrationConfigured ? (
+                <button type="button" className="routing-action" disabled={locationBusy} onClick={() => setGeoIpReader(false)}>
+                  {t('googleGeoIpRevokeToken')}
+                </button>
+              ) : null}
+            </div>
+            {geoIpToken ? <p><code>{geoIpToken}</code></p> : null}
+          </details>
+
           <p className="google-location-note">
             <AlertTriangle size={15} />
             {t('googleLocationSafetyNote')}
@@ -1237,10 +1463,10 @@ export default function DualWanServiceRouting({
                         ? t('googleLocationApiLimitLastConfirmed')
                         : currentProbe?.ok === false
                         ? `${t('googleLocationLastKnown')}: ${currentProbe.error}`
-                        : location
+                        : location?.detectedAt
                           ? t('googleLocationDetectedAt').replace(
                             '{date}',
-                            new Date(location.detectedAt || locationPolicy.lastCheckAt).toLocaleString(),
+                            new Date(location.detectedAt).toLocaleString(),
                           )
                           : t('noData')}
                     </small>
@@ -1251,6 +1477,10 @@ export default function DualWanServiceRouting({
                           Math.round(location.accuracyMeters).toLocaleString(),
                         )}
                       </small>
+                    ) : null}
+                    {location?.measurementSource ? <small>{t('googleLocationApiMeasurement')}</small> : null}
+                    {location?.publicIp ? (
+                      <small>{t('googleLocationReportPublicIp').replace('{ip}', location.publicIp)} · {location.publicIpSource}</small>
                     ) : null}
                   </div>
                 );
@@ -1266,6 +1496,35 @@ export default function DualWanServiceRouting({
               </div>
             </div>
           ) : null}
+
+          <div className="google-location-recovery">
+            <strong>{t('googleYoutubeRegionTitle')}</strong>
+            {locationPolicy.youtubeRegion ? (
+              <>
+                <small>
+                  {locationPolicy.youtubeRegion.wans.map((wan) => (
+                    `${wan.id === 'wan0' ? primaryLabel : secondaryLabel}: ${wan.countryCode || t('noData')}`
+                  )).join(' · ')}
+                  {' · '}{new Date(locationPolicy.youtubeRegion.checkedAt).toLocaleString()}
+                </small>
+                <small role="status">{t(locationPolicy.youtubeRegion.mismatch
+                  ? 'googleYoutubeRegionMismatch' : locationPolicy.youtubeRegion.complete
+                    ? 'googleYoutubeRegionMatch' : 'googleYoutubeRegionUnavailable')}</small>
+                {locationPolicy.youtubeRegion.outcome === 'daily_switch_limit' ? (
+                  <small>{t('googleLocationOutcome_daily_switch_limit')}</small>
+                ) : null}
+                {locationPolicy.youtubeRegion.outcome === 'routing_apply_failed' ? (
+                  <small>{t('googleLocationOutcome_routing_apply_failed')}</small>
+                ) : null}
+              </>
+            ) : <small>{t('noData')}</small>}
+            <div className="button-row">
+              <button type="button" className="routing-action" disabled={locationBusy || !locationPolicy.enabled}
+                onClick={checkYouTube}>
+                <Globe2 size={15} />{t('googleYoutubeRegionCheck')}
+              </button>
+            </div>
+          </div>
 
           {locationReportItems.length ? (
             <div className="google-location-report">

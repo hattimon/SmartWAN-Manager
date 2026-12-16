@@ -251,13 +251,25 @@ ip rule show 2>/dev/null || true
   };
 }
 
-export async function applyDualWan(settings, input) {
+export async function applyDualWan(settings, input, { expectedNvram } = {}) {
   const form = normalizeDualWanInput(input);
   const ruleList = buildAsusRuleList(form.rules);
   const dualWanValue = `${form.primary} ${form.enabled ? form.secondary : 'none'}`;
   const ratio = `${form.ratioPrimary}:${form.ratioSecondary}`;
   const smartwanCtl = `${settings.smartwanDir || '/jffs/addons/smartwan.d'}/smartwanctl.sh`;
+  const checkKeys = [
+    'wans_dualwan', 'wans_dualwan_enable', 'wans_mode', 'wans_lb_ratio',
+    'wans_routing_enable', 'wans_routing_rulelist', 'wans_lanport', 'wan0_ifname', 'wan1_ifname',
+  ];
+  const guard = expectedNvram ? checkKeys.map((key) => (
+    `[ "$(nvram get ${key} 2>/dev/null)" = ${shellQuote(expectedNvram[key] || '')} ] || { echo 'Dual WAN settings changed before apply' >&2; exit 75; }`
+  )).join('\n') : '';
   const before = await readDualWan(settings);
+  if (expectedNvram && (!before.ok || checkKeys.some((key) => (
+    (before.nvram[key] || '') !== (expectedNvram[key] || '')
+  )))) {
+    throw new Error('Dual WAN settings changed before apply.');
+  }
   await fs.mkdir(APPLY_BACKUP_DIR, { recursive: true });
   const backupFile = path.join(
     APPLY_BACKUP_DIR,
@@ -276,6 +288,7 @@ export async function applyDualWan(settings, input) {
   );
   const script = `
 PATH=$PATH:/sbin:/usr/sbin:/bin:/usr/bin
+${guard}
 nvram set wans_dualwan=${shellQuote(dualWanValue)}
 nvram set wans_dualwan_enable=${form.enabled ? '1' : '0'}
 nvram set wans_mode=${shellQuote(form.mode)}

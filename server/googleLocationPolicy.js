@@ -1,3 +1,4 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR } from './configStore.js';
@@ -7,11 +8,23 @@ import { shellQuote } from './smartwanConfig.js';
 import { googleYoutubeGeminiCidrs } from '../src/dualWanRuleTemplates.js';
 import { resetRoutingGroups } from './routingGroupStore.js';
 import { recordManualEvent } from './wanEventStore.js';
+import { isPublicIpv4, readWanPublicIpEvidence } from './publicIpHistoryStore.js';
+import { evaluateYoutubeRegion, probeYoutubeRegion } from './googleServiceRegion.js';
+import {
+  DEFAULT_RECOVERY_SETTINGS,
+  REGIONALIZATION_SERVICES,
+  emptyGoogleRecovery,
+  normalizeRecoverySettings,
+  observeGoogleRecovery,
+} from './googleLocationRecovery.js';
 
 const POLICY_FILE = path.join(DATA_DIR, 'google-location-policy.json');
 const ALLOWED_INTERVALS = new Set([10, 60, 240, 480, 1440]);
 const GOOGLE_DESTINATIONS = new Set(googleYoutubeGeminiCidrs);
 const AUTOMATIC_SWITCH_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const PUBLIC_IP_EVIDENCE_MAX_AGE_MS = 5 * 60_000;
+const RECENT_MEASUREMENT_LIMIT = 24;
+const GOOGLE_MEASUREMENT_SOURCE = 'google-geolocation-ipv4+reverse-geocoding';
 
 const defaults = {
   version: 1,
@@ -26,6 +39,8 @@ const defaults = {
   baselineGoogleRules: [],
   temporaryRoutingActive: false,
   apiKey: '',
+  integrationTokenHash: '',
+  pendingCheckAt: '',
   lastCheckAt: '',
   nextCheckAt: '',
   lastAppliedWan: '',
@@ -36,6 +51,11 @@ const defaults = {
     wan1: null,
   },
   lastResult: null,
+  recoverySettings: DEFAULT_RECOVERY_SETTINGS,
+  recovery: emptyGoogleRecovery(),
+  recentMeasurements: [],
+  youtubeRegion: null,
+  youtubeRecoveryRequired: false,
 };
 
 function normalizeWan(value) {
@@ -124,6 +144,9 @@ export function normalizePolicy(input = {}, current = defaults) {
       ? current.temporaryRoutingActive === true
       : input.temporaryRoutingActive === true,
     apiKey: String(input.apiKey ?? current.apiKey ?? '').trim(),
+    integrationTokenHash: /^[a-f0-9]{64}$/.test(input.integrationTokenHash ?? current.integrationTokenHash)
+      ? input.integrationTokenHash ?? current.integrationTokenHash : '',
+    pendingCheckAt: normalizeStoredText(input.pendingCheckAt ?? current.pendingCheckAt),
     lastCheckAt: normalizeStoredText(input.lastCheckAt ?? current.lastCheckAt),
     nextCheckAt: normalizeStoredText(input.nextCheckAt ?? current.nextCheckAt),
     lastAppliedWan: ['wan0', 'wan1'].includes(input.lastAppliedWan ?? current.lastAppliedWan)
@@ -145,6 +168,12 @@ export function normalizePolicy(input = {}, current = defaults) {
       ...(current.lastKnownLocations || {}),
       ...(input.lastKnownLocations || {}),
     },
+    recoverySettings: normalizeRecoverySettings(input.recoverySettings, current.recoverySettings),
+    recovery: { ...emptyGoogleRecovery(), ...(input.recovery ?? current.recovery) },
+    recentMeasurements: (Array.isArray(input.recentMeasurements)
+      ? input.recentMeasurements : current.recentMeasurements || []).slice(0, RECENT_MEASUREMENT_LIMIT),
+    youtubeRegion: input.youtubeRegion ?? current.youtubeRegion,
+    youtubeRecoveryRequired: (input.youtubeRecoveryRequired ?? current.youtubeRecoveryRequired) === true,
   };
 }
 
@@ -156,6 +185,15 @@ async function writePolicy(policy) {
   return policy;
 }
 
+function redactGooglePolicy({ apiKey, integrationTokenHash, ...policy }) {
+  return {
+    ...policy,
+    apiKey: '',
+    configured: Boolean(apiKey),
+    integrationConfigured: Boolean(integrationTokenHash),
+  };
+}
+
 export async function loadGoogleLocationPolicy({ includeSecret = false } = {}) {
   let stored = defaults;
   try {
@@ -165,20 +203,21 @@ export async function loadGoogleLocationPolicy({ includeSecret = false } = {}) {
       console.warn(`Could not load Google location policy: ${error.message}`);
     }
   }
-  if (includeSecret) return stored;
-  return {
-    ...stored,
-    apiKey: '',
-    configured: Boolean(stored.apiKey),
-  };
+  return includeSecret ? stored : redactGooglePolicy(stored);
 }
 
 export async function saveGoogleLocationPolicy(input = {}) {
   const current = await loadGoogleLocationPolicy({ includeSecret: true });
   const clearApiKey = input.clearApiKey === true;
   const next = normalizePolicy({
-    ...input,
     enabled: clearApiKey ? false : input.enabled,
+    preferredCountryCode: input.preferredCountryCode,
+    preferredCountryName: input.preferredCountryName,
+    intervalMinutes: input.intervalMinutes,
+    preferredWan: input.preferredWan,
+    source: input.source,
+    sources: input.sources,
+    recoverySettings: input.recoverySettings,
     apiKey: clearApiKey
       ? ''
       : String(input.apiKey || '').trim() || current.apiKey,
@@ -201,18 +240,137 @@ export async function saveGoogleLocationPolicy(input = {}) {
       ...(current.sources || [current.source]),
     ])];
   }
-  const saved = await writePolicy(next);
-  return {
-    ...saved,
-    apiKey: '',
-    configured: Boolean(saved.apiKey),
+  if (['enabled', 'preferredCountryCode', 'intervalMinutes', 'preferredWan', 'apiKey']
+    .some((key) => next[key] !== current[key])
+    || JSON.stringify(next.sources) !== JSON.stringify(current.sources)
+    || ['minimumChecks', 'stabilizationMinutes', 'requireConfirmation']
+      .some((key) => next.recoverySettings[key] !== current.recoverySettings[key])) {
+    next.recovery = emptyGoogleRecovery();
+  }
+  if (next.temporaryRoutingActive && next.recoverySettings.hold) {
+    next.recovery = { ...next.recovery, status: 'held' };
+  } else if (next.recovery.status === 'held') {
+    next.recovery = { ...next.recovery, status: 'waiting' };
+  }
+  return redactGooglePolicy(await writePolicy(next));
+}
+
+export function geoIpReaderAuthorized(policy, token) {
+  return /^[a-f0-9]{64}$/.test(policy.integrationTokenHash || '')
+    && /^[A-Za-z0-9_-]{43}$/.test(token)
+    && timingSafeEqual(
+      Buffer.from(policy.integrationTokenHash, 'hex'),
+      createHash('sha256').update(token).digest(),
+    );
+}
+
+export async function setGeoIpReaderAccess(enabled) {
+  const policy = await loadGoogleLocationPolicy({ includeSecret: true });
+  const token = enabled ? randomBytes(32).toString('base64url') : '';
+  await writePolicy({
+    ...policy,
+    integrationTokenHash: token ? createHash('sha256').update(token).digest('hex') : '',
+  });
+  return { configured: Boolean(token), token };
+}
+
+export function googleRegionalizationWan(policy) {
+  if (!policy.temporaryRoutingActive) return '';
+  if (policy.lastAppliedWan === 'wan0') return 'wan1';
+  return policy.lastAppliedWan === 'wan1' ? 'wan0' : '';
+}
+
+export async function confirmGoogleRegionalization(input, username, now = Date.now()) {
+  const policy = await loadGoogleLocationPolicy({ includeSecret: true });
+  const recovery = policy.recovery;
+  const wanId = googleRegionalizationWan(policy);
+  const location = policy.lastKnownLocations[wanId];
+  const lastAt = Date.parse(recovery.lastAt);
+  const recent = now >= lastAt && now - lastAt <= policy.intervalMinutes * 90_000;
+  if (!policy.enabled || policy.pendingCheckAt || !wanId || !recovery.stable || !recent
+    || recovery.firstAt !== input?.firstAt || wanId !== input.wanId
+    || !location?.publicIp || location.publicIp !== input.publicIp
+    || recovery.paths?.[wanId]?.publicIp !== location.publicIp
+    || !Array.isArray(input.services)
+    || !REGIONALIZATION_SERVICES.every((service) => input.services.includes(service))) {
+    throw Object.assign(new Error('Current WAN evidence and all four service checks are required.'), { statusCode: 409 });
+  }
+  const confirmation = {
+    firstAt: recovery.firstAt,
+    confirmedAt: new Date(now).toISOString(),
+    wanId,
+    publicIp: location.publicIp,
+    services: REGIONALIZATION_SERVICES,
+    username,
   };
+  return redactGooglePolicy(await writePolicy({
+    ...policy,
+    recovery: { ...recovery, confirmation, status: policy.recoverySettings.hold ? 'held' : 'confirmed' },
+  }));
+}
+
+function googleMeasurementEvidence(wan) {
+  if (!wan) return null;
+  return {
+    wanId: wan.wanId || wan.id || '',
+    ifname: wan.ifname || '',
+    status: wan.reusedLastKnown ? 'cached' : wan.ok === false ? 'unavailable' : 'measured',
+    countryCode: wan.countryCode || '',
+    measuredAt: wan.detectedAt || '',
+    accuracyMeters: Number.isFinite(wan.accuracyMeters) ? wan.accuracyMeters : null,
+    source: wan.measurementSource || '',
+    publicIp: wan.publicIp || '',
+    publicIpSource: wan.publicIpSource || '',
+    publicIpConfirmedAt: wan.publicIpConfirmedAt || '',
+    errorCategory: wan.errorCategory || '',
+  };
+}
+
+export function googleLocationEvidenceSnapshot(policy) {
+  const { status, firstAt, lastAt, consecutive, stable, confirmation } = policy.recovery;
+  return {
+    version: 1,
+    readOnly: true,
+    enabled: policy.enabled,
+    expectedCountryCode: policy.preferredCountryCode,
+    temporaryRoutingActive: policy.temporaryRoutingActive,
+    recoverySettings: policy.recoverySettings,
+    recovery: { status, firstAt, lastAt, consecutive, stable },
+    regionalization: confirmation
+      ? { status: 'confirmed', confirmedAt: confirmation.confirmedAt, wanId: confirmation.wanId, services: confirmation.services }
+      : { status: 'unverified' },
+    youtubeRegion: policy.youtubeRegion,
+    lastCheckAt: policy.lastCheckAt,
+    lastKnownLocations: Object.fromEntries(['wan0', 'wan1'].map((id) => [
+      id, googleMeasurementEvidence(policy.lastKnownLocations[id]),
+    ])),
+    recentMeasurements: policy.recentMeasurements,
+  };
+}
+
+export function publicIpForGoogleMeasurement(wan, evidence, detectedAt) {
+  const age = Date.parse(detectedAt) - Date.parse(evidence?.confirmedAt);
+  // Only accept explicitly WAN-bound IPv4 history. The address belongs to the
+  // WAN at the recorded time and is not an address returned by the Google API.
+  if (evidence && evidence.ifname === wan.ifname && isPublicIpv4(evidence.ip)
+    && /^(?:curl-source:|wget-bind:)/.test(evidence.source)
+    && age >= 0 && age <= PUBLIC_IP_EVIDENCE_MAX_AGE_MS) {
+    return { publicIp: evidence.ip, publicIpSource: evidence.source, publicIpConfirmedAt: evidence.confirmedAt };
+  }
+  if (isPublicIpv4(wan.wanAddress)) {
+    return {
+      publicIp: wan.wanAddress,
+      publicIpSource: `nvram:${wan.id}_ipaddr`,
+      publicIpConfirmedAt: wan.addressReadAt,
+    };
+  }
+  return {};
 }
 
 async function routerFetch(settings, ifname, url, { method = 'GET', body = '' } = {}) {
   const request = method === 'POST'
-    ? `"$CURL_BIN" --silent --show-error --max-time 15 --interface ${shellQuote(ifname)} -H 'Content-Type: application/json' --data ${shellQuote(body)} --write-out '\n__SMARTWAN_HTTP_STATUS__:%{http_code}' ${shellQuote(url)}`
-    : `"$CURL_BIN" --silent --show-error --max-time 15 --interface ${shellQuote(ifname)} --write-out '\n__SMARTWAN_HTTP_STATUS__:%{http_code}' ${shellQuote(url)}`;
+    ? `"$CURL_BIN" --ipv4 --silent --show-error --max-time 15 --interface ${shellQuote(ifname)} -H 'Content-Type: application/json' --data ${shellQuote(body)} --write-out '\n__SMARTWAN_HTTP_STATUS__:%{http_code}' ${shellQuote(url)}`
+    : `"$CURL_BIN" --ipv4 --silent --show-error --max-time 15 --interface ${shellQuote(ifname)} --write-out '\n__SMARTWAN_HTTP_STATUS__:%{http_code}' ${shellQuote(url)}`;
   const script = `
 PATH=$PATH:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CURL_BIN="$(which curl 2>/dev/null)"
@@ -288,7 +446,7 @@ export function parseGoogleReverseGeocode(geocode = {}) {
   };
 }
 
-async function probeWanCountry(settings, apiKey, wan) {
+async function probeWanCountry(settings, apiKey, wan, publicIpEvidence) {
   if (!wan.ifname) {
     return { ...wan, ok: false, error: 'WAN interface was not detected.' };
   }
@@ -299,6 +457,7 @@ async function probeWanCountry(settings, apiKey, wan) {
       `https://www.googleapis.com/geolocation/v1/geolocate?key=${encodeURIComponent(apiKey)}`,
       { method: 'POST', body: '{"considerIp":true}' },
     );
+    const detectedAt = new Date().toISOString();
     if (geolocation?.error || geolocation?.status === 'OVER_QUERY_LIMIT') {
       throw googleApiResultError(geolocation, 'Google Geolocation API rejected the request.');
     }
@@ -329,6 +488,9 @@ async function probeWanCountry(settings, apiKey, wan) {
       latitude: lat,
       longitude: lng,
       accuracyMeters: Number(geolocation?.accuracy || 0),
+      detectedAt,
+      measurementSource: GOOGLE_MEASUREMENT_SOURCE,
+      ...publicIpForGoogleMeasurement(wan, publicIpEvidence, detectedAt),
     };
   } catch (error) {
     return {
@@ -357,6 +519,7 @@ export function googleRoutingMatches(rules, sources, targetWan) {
       rule.source === source && GOOGLE_DESTINATIONS.has(rule.destination)
     ));
     return matching.length === GOOGLE_DESTINATIONS.size
+      && new Set(matching.map((rule) => rule.destination)).size === GOOGLE_DESTINATIONS.size
       && matching.every((rule) => String(rule.unit) === unit);
   });
 }
@@ -366,13 +529,14 @@ export function googleRoutingAction({
   measurementComplete = true,
   allWansMatchExpectedCountry,
   temporaryRoutingActive,
+  restorationReady = false,
   routingMatchesTarget,
   hasTargetWan,
 }) {
   if (!enabled) return 'none';
   if (!measurementComplete) return 'none';
   if (allWansMatchExpectedCountry) {
-    return temporaryRoutingActive ? 'restore' : 'none';
+    return temporaryRoutingActive && restorationReady ? 'restore' : 'none';
   }
   return hasTargetWan && !routingMatchesTarget ? 'apply' : 'none';
 }
@@ -422,25 +586,10 @@ export function buildLocationDecisionProbes(probes = [], lastKnownLocations = {}
       latitude: cached.latitude,
       longitude: cached.longitude,
       accuracyMeters: cached.accuracyMeters,
-      reusedLastKnown: true,
-      detectedAt: cached.detectedAt || '',
-    };
-  });
-}
-
-export function buildLastConfirmedLocationProbes(probes = [], lastKnownLocations = {}) {
-  return probes.map((probe) => {
-    const cached = lastKnownLocations?.[probe.id];
-    if (probe.ok || !cached?.countryCode) return probe;
-    return {
-      ...probe,
-      ok: true,
-      countryCode: cached.countryCode,
-      countryName: cached.countryName || cached.countryCode,
-      cityName: cached.cityName || '',
-      latitude: cached.latitude,
-      longitude: cached.longitude,
-      accuracyMeters: cached.accuracyMeters,
+      measurementSource: cached.measurementSource,
+      publicIp: cached.publicIp,
+      publicIpSource: cached.publicIpSource,
+      publicIpConfirmedAt: cached.publicIpConfirmedAt,
       reusedLastKnown: true,
       detectedAt: cached.detectedAt || '',
     };
@@ -469,6 +618,8 @@ export function googleLocationEventSignature(result) {
       wan.id,
       wan.ok ? wan.countryCode : 'error',
     ]),
+    youtubeCountries: result.youtubeDisagreement
+      ? result.youtubeRegion.wans.map((wan) => [wan.id, wan.countryCode]) : undefined,
   });
 }
 
@@ -497,7 +648,7 @@ export function shouldRecordGoogleLocationEvent({
 } = {}) {
   if (applied || ['routing_changed', 'routing_restored'].includes(outcome)) return true;
   if (countryChanges.length > 0) return true;
-  return outcome === 'daily_switch_limit'
+  return ['daily_switch_limit', 'routing_apply_failed', 'routing_restore_blocked'].includes(outcome)
     && Boolean(previousSignature)
     && previousSignature !== signature;
 }
@@ -537,11 +688,17 @@ export function buildGoogleLocationPublicStatus(
     cityName: location?.cityName || '',
     checkedAt: location?.detectedAt || policy.lastCheckAt || '',
     alternativeRoutingActive,
+    youtubeRegion: policy.youtubeRegion ? {
+      checkedAt: policy.youtubeRegion.checkedAt,
+      mismatch: policy.youtubeRegion.mismatch,
+      wans: policy.youtubeRegion.wans.map(({ id, ok, countryCode }) => ({ id, ok, countryCode })),
+    } : null,
   };
 }
 
 async function recordLocationEvent(result, policy, { testMode = false } = {}) {
-  const countries = Object.fromEntries(result.wans.map((wan) => [
+  const observedWans = result.youtubeDisagreement ? result.youtubeRegion.wans : result.wans;
+  const countries = Object.fromEntries(observedWans.map((wan) => [
     wan.id,
     {
       label: wan.label,
@@ -553,28 +710,32 @@ async function recordLocationEvent(result, policy, { testMode = false } = {}) {
     },
   ]));
   const changedRouting = ['routing_changed', 'routing_restored'].includes(result.outcome);
+  const routingUnconfirmed = ['routing_apply_failed', 'routing_restore_blocked'].includes(result.outcome);
   const rateLimited = result.outcome === 'daily_switch_limit';
-  const hasMismatch = result.wans.some((wan) => (
+  const hasMismatch = observedWans.some((wan) => (
     wan.ok && wan.countryCode !== policy.preferredCountryCode
   ));
   await recordManualEvent({
     type: 'google-location-routing',
-    source: testMode ? 'google-location-manual-check' : 'google-location-monitor',
+    source: result.youtubeDisagreement ? 'google-youtube-region-monitor'
+      : testMode ? 'google-location-manual-check' : 'google-location-monitor',
     severity: result.outcome === 'routing_restored'
       ? 'success'
-      : changedRouting || rateLimited || hasMismatch
+      : changedRouting || rateLimited || routingUnconfirmed || hasMismatch
         ? 'warning'
         : 'info',
     testMode,
     action: result.outcome === 'routing_restored'
       ? 'Temporary Google service routing was removed after both WAN locations recovered.'
-      : changedRouting
+      : routingUnconfirmed
+        ? 'The requested Google routing change was not confirmed.'
+        : changedRouting
         ? 'Google service routing was moved to the WAN matching the expected country.'
       : rateLimited
         ? 'A routing change was required, but the daily automatic switch limit prevented it.'
         : 'Google WAN location status changed; routing was not modified.',
     profile: 'Google / YouTube / Gemini',
-    summary: changedRouting
+    summary: routingUnconfirmed ? 'Google routing requires review.' : changedRouting
       ? result.outcome === 'routing_restored'
         ? 'Google location policy restored normal Dual WAN routing.'
         : 'Google location policy automatically changed Dual WAN routing.'
@@ -595,39 +756,80 @@ async function recordLocationEvent(result, policy, { testMode = false } = {}) {
       routingWan: result.routingWan || '',
       countryChanges: result.countryChanges || [],
       countries,
+      youtubeRegion: result.youtubeDisagreement ? result.youtubeRegion : null,
+      ruleCount: result.ruleCount,
     },
   });
 }
 
-export async function runGoogleLocationPolicy(settings, { force = false } = {}) {
-  const policy = await loadGoogleLocationPolicy({ includeSecret: true });
+async function applyManagedGoogleRules(settings, current, rules) {
+  try {
+    await applyDualWan(settings, { ...current.form, rules }, { expectedNvram: current.nvram });
+  } catch (error) {
+    console.warn(`Could not apply Google routing: ${error.message}`);
+    return false;
+  }
+  await resetRoutingGroups(rules).catch((error) => {
+    console.warn(`Could not refresh routing groups after changing Google routing: ${error.message}`);
+  });
+  return true;
+}
+
+export async function runGoogleLocationPolicy(settings, { force = false, youtubeOnly = false } = {}) {
+  let policy = await loadGoogleLocationPolicy({ includeSecret: true });
   if (!policy.apiKey) throw new Error('Google Maps Platform API key is not configured.');
   if (!policy.enabled && !force) return { skipped: true, reason: 'disabled' };
-  if (!force && policy.nextCheckAt && new Date(policy.nextCheckAt).getTime() > Date.now()) {
+  if (!force && !youtubeOnly && policy.nextCheckAt && new Date(policy.nextCheckAt).getTime() > Date.now()) {
     return { skipped: true, reason: 'not_due', nextCheckAt: policy.nextCheckAt };
   }
 
   const current = await readDualWan(settings);
+  if (!current.ok) throw new Error('Current Dual WAN configuration could not be read.');
+  const addressReadAt = new Date().toISOString();
+  const publicIpEvidence = await readWanPublicIpEvidence();
   const wanDefinitions = ['wan0', 'wan1'].map((id, index) => ({
     id,
     unit: String(index),
     label: id.toUpperCase(),
     ifname: current.nvram[`${id}_ifname`] || '',
+    wanAddress: current.nvram[`${id}_ipaddr`] || '',
+    addressReadAt,
   }));
-  const probes = [];
-  for (const wan of wanDefinitions) {
-    probes.push(await probeWanCountry(settings, policy.apiKey, wan));
+  // Reserve the existing interval before calling Google, including across a
+  // restart or a failed router apply. A partly completed cycle cannot extend
+  // the previous recovery streak.
+  const ambiguousMapping = wanDefinitions[0].ifname && wanDefinitions[0].ifname === wanDefinitions[1].ifname;
+  let probes = [];
+  if (youtubeOnly) {
+    const last = policy.lastResult?.wans || [];
+    probes = wanDefinitions.map((wan) => last.find((probe) => (
+      probe.id === wan.id && probe.ifname && probe.ifname === wan.ifname && probe.ok && !probe.reusedLastKnown
+      && Date.now() >= Date.parse(probe.detectedAt)
+      && Date.now() - Date.parse(probe.detectedAt) <= policy.intervalMinutes * 90_000
+    )));
+    if (policy.pendingCheckAt || ambiguousMapping || probes.some((probe) => !probe)) {
+      throw Object.assign(new Error('A recent successful Google API result for both current WANs is required.'), { statusCode: 409 });
+    }
+  } else {
+    policy = await writePolicy({
+      ...policy,
+      recovery: policy.pendingCheckAt ? emptyGoogleRecovery('incomplete') : policy.recovery,
+      pendingCheckAt: addressReadAt,
+      nextCheckAt: new Date(Date.parse(addressReadAt) + policy.intervalMinutes * 60_000).toISOString(),
+    });
+    for (const wan of wanDefinitions) {
+      probes.push(ambiguousMapping
+        ? { ...wan, ok: false, errorCategory: 'wan_mapping', error: 'Both WANs map to the same interface.' }
+        : await probeWanCountry(settings, policy.apiKey, wan, publicIpEvidence[wan.id]));
+    }
   }
 
   // A transport failure is an incomplete measurement, never evidence that a
   // WAN is in the wrong country. Quota exhaustion reuses the last successful
   // location for display/continuity, but cannot initiate a new routing change.
   const decisionProbes = buildLocationDecisionProbes(probes, policy.lastKnownLocations);
-  const lastConfirmedProbes = buildLastConfirmedLocationProbes(
-    probes,
-    policy.lastKnownLocations,
-  );
-  const measurementComplete = probes.every((probe) => probe.ok);
+  const measurementComplete = probes.every((probe) => probe.ok)
+    && new Set(probes.map((probe) => probe.ifname)).size === 2;
   const quotaFallbackActive = probes.some((probe) => (
     probe.errorCategory === 'api_quota'
     && decisionProbes.find((candidate) => candidate.id === probe.id)?.reusedLastKnown
@@ -639,26 +841,40 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
   const sources = policy.sources;
   const cleanupSources = new Set([...sources, ...(policy.lastManagedSources || [])]);
   const previousWan = existingGoogleWan(current.form.rules, sources);
-  const decision = chooseTargetWan(policy, decisionProbes, previousWan);
-  const liveWansMatchExpectedCountry = decisionProbes.length === 2 && decisionProbes.every((probe) => (
+  const allGoogleApiCountriesMatch = measurementComplete && probes.every((probe) => (
     probe.ok && probe.countryCode === policy.preferredCountryCode
   ));
-  const lastConfirmedWansMatchExpectedCountry = lastConfirmedProbes.length === 2
-    && lastConfirmedProbes.every((probe) => (
-      probe.ok && probe.countryCode === policy.preferredCountryCode
-    ));
-  // Last confirmed locations may only remove an existing temporary routing
-  // layer. They can never create or move Google routes after an incomplete
-  // measurement.
-  const restoreFromLastConfirmed = policy.temporaryRoutingActive
-    && !measurementComplete
-    && lastConfirmedWansMatchExpectedCountry;
-  const allWansMatchExpectedCountry = liveWansMatchExpectedCountry || restoreFromLastConfirmed;
+  const youtubeWans = [];
+  if (policy.enabled && !ambiguousMapping && (youtubeOnly || allGoogleApiCountriesMatch)) {
+    // Keep probes sequential so an interface failure cannot reuse the other request.
+    for (const wan of wanDefinitions) {
+      youtubeWans.push(await probeYoutubeRegion(settings, wan));
+    }
+  }
+  const youtube = evaluateYoutubeRegion(youtubeWans, policy.preferredCountryCode);
+  const youtubeDisagreement = allGoogleApiCountriesMatch && youtube.mismatch;
+  const youtubeRegion = youtubeWans.length ? {
+    checkedAt: new Date().toISOString(),
+    source: 'youtube-web',
+    wans: youtubeWans,
+    ...youtube,
+  } : policy.youtubeRegion;
+  const previouslyObserved = policy.youtubeRegion?.wans?.map((wan) => wan.countryCode).join('/');
+  const newYoutubeDisagreement = youtubeDisagreement && (
+    !policy.youtubeRegion?.mismatch || previouslyObserved !== youtubeWans.map((wan) => wan.countryCode).join('/')
+  );
+  const recoveryProbes = youtubeDisagreement
+    ? probes.map((probe) => ({ ...probe, countryCode: youtubeWans.find((wan) => wan.id === probe.id).countryCode }))
+    : policy.youtubeRecoveryRequired && !youtube.matches ? [] : probes;
+  const recovery = observeGoogleRecovery(policy, recoveryProbes, { scheduled: !force && !youtubeOnly });
+  const decision = chooseTargetWan(policy, youtubeDisagreement ? youtubeWans : decisionProbes, previousWan);
+  const allWansMatchExpectedCountry = allGoogleApiCountriesMatch && !youtubeDisagreement;
   const routingAction = googleRoutingAction({
     enabled: policy.enabled,
-    measurementComplete: measurementComplete || restoreFromLastConfirmed,
+    measurementComplete: youtubeOnly ? youtubeDisagreement : measurementComplete,
     allWansMatchExpectedCountry,
     temporaryRoutingActive: policy.temporaryRoutingActive,
+    restorationReady: !force && !youtubeOnly && recovery.status === 'ready',
     routingMatchesTarget: decision.targetWan
       ? googleRoutingMatches(current.form.rules, sources, decision.targetWan)
       : false,
@@ -671,7 +887,8 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
       : decision.targetWan
         ? 'location_ok'
         : 'no_matching_wan';
-  let reason = incompleteTransportProbe
+  let reason = youtubeDisagreement ? 'youtube_region_conflicts_with_google_api'
+    : incompleteTransportProbe
     ? 'wan_location_probe_failed'
     : quotaFallbackActive
       ? 'google_api_limit_last_known_location_used'
@@ -683,26 +900,29 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
   let baselineGoogleRules = policy.baselineGoogleRules || [];
 
   if (routingAction === 'restore') {
-    reason = restoreFromLastConfirmed
-      ? 'last_confirmed_wans_match_expected_country'
-      : 'all_wans_match_expected_country';
+    reason = 'stable_wans_match_expected_country';
+    const managedSources = policy.lastManagedSources.length ? policy.lastManagedSources : sources;
     if (current.form.mode !== 'lb' || !current.form.routingEnabled) {
       outcome = 'routing_not_available';
+    } else if (!policy.lastAppliedWan || !googleRoutingMatches(
+      current.form.rules, managedSources, policy.lastAppliedWan,
+    )) {
+      outcome = 'routing_restore_blocked';
+      reason = 'managed_google_rules_changed';
     } else {
       const restoredRules = restoreGoogleBaselineRules(
         current.form.rules,
-        cleanupSources,
+        managedSources,
         baselineGoogleRules,
       );
-      await applyDualWan(settings, { ...current.form, rules: restoredRules });
-      await resetRoutingGroups(restoredRules);
-      outcome = 'routing_restored';
-      applied = true;
-      ruleCount = restoredRules.length;
+      applied = await applyManagedGoogleRules(settings, current, restoredRules);
+      outcome = applied ? 'routing_restored' : 'routing_apply_failed';
+      if (applied) ruleCount = restoredRules.length;
+      else reason = 'dual_wan_apply_failed';
     }
   } else if (policy.enabled && allWansMatchExpectedCountry && measurementComplete) {
-    reason = 'all_wans_match_expected_country';
-    outcome = 'location_ok';
+    reason = policy.temporaryRoutingActive ? recovery.status : 'all_wans_match_expected_country';
+    outcome = policy.temporaryRoutingActive ? 'routing_retained' : 'location_ok';
   } else if (routingAction === 'apply') {
     if (current.form.mode !== 'lb' || !current.form.routingEnabled) {
       outcome = 'routing_not_available';
@@ -732,12 +952,11 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
       } else if (nextRules.length > 64) {
         outcome = 'rule_limit';
       } else {
-        await applyDualWan(settings, { ...current.form, rules: nextRules });
-        await resetRoutingGroups(nextRules);
-        outcome = 'routing_changed';
-        applied = true;
-        automaticSwitchApplied = true;
-        ruleCount = nextRules.length;
+        applied = await applyManagedGoogleRules(settings, current, nextRules);
+        outcome = applied ? 'routing_changed' : 'routing_apply_failed';
+        automaticSwitchApplied = applied;
+        if (applied) ruleCount = nextRules.length;
+        else reason = 'dual_wan_apply_failed';
       }
     }
   }
@@ -766,6 +985,9 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
     rateLimitUntil,
     applied,
     ruleCount,
+    trigger: force || youtubeOnly ? 'manual' : 'scheduled',
+    youtubeDisagreement,
+    youtubeRegion: youtubeWans.length ? { ...youtubeRegion, outcome, ruleCount, routingWan } : youtubeRegion,
     temporaryRoutingActive,
     routingWan,
     countryChanges,
@@ -775,36 +997,27 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
     wans: decisionProbes,
   };
   const signature = googleLocationEventSignature(result);
-  if (shouldRecordGoogleLocationEvent({
-    outcome,
-    applied,
-    countryChanges,
-    previousSignature: policy.lastOutcomeSignature,
-    signature,
-  })) {
-    await recordLocationEvent(result, policy, { testMode: force });
-  }
   const lastKnownLocations = {
     ...policy.lastKnownLocations,
   };
   for (const wan of probes) {
     if (!wan.ok) continue;
     lastKnownLocations[wan.id] = {
-      wanId: wan.id,
-      ifname: wan.ifname,
-      countryCode: wan.countryCode,
+      ...googleMeasurementEvidence(wan),
       countryName: wan.countryName,
       cityName: wan.cityName || '',
       latitude: wan.latitude,
       longitude: wan.longitude,
       accuracyMeters: wan.accuracyMeters,
-      detectedAt: result.checkedAt,
+      detectedAt: wan.detectedAt,
+      measurementSource: wan.measurementSource,
     };
   }
   const next = {
     ...policy,
-    lastCheckAt: result.checkedAt,
-    nextCheckAt: new Date(
+    pendingCheckAt: youtubeOnly ? policy.pendingCheckAt : '',
+    lastCheckAt: youtubeOnly ? policy.lastCheckAt : result.checkedAt,
+    nextCheckAt: youtubeOnly ? policy.nextCheckAt : new Date(
       checkedAt.getTime() + policy.intervalMinutes * 60 * 1000,
     ).toISOString(),
     lastAppliedWan: outcome === 'routing_restored'
@@ -823,18 +1036,42 @@ export async function runGoogleLocationPolicy(settings, { force = false } = {}) 
         ? baselineGoogleRules
         : policy.baselineGoogleRules,
     temporaryRoutingActive,
+    youtubeRegion: result.youtubeRegion,
+    youtubeRecoveryRequired: temporaryRoutingActive && (policy.youtubeRecoveryRequired || youtubeDisagreement),
     lastAutomaticSwitchAt: automaticSwitchApplied
       ? result.checkedAt
       : policy.lastAutomaticSwitchAt,
     lastOutcomeSignature: signature,
-    lastKnownLocations,
-    lastResult: result,
+    lastKnownLocations: youtubeOnly ? policy.lastKnownLocations : lastKnownLocations,
+    lastResult: youtubeOnly ? policy.lastResult : result,
+    recovery: outcome === 'routing_restored' ? { ...recovery, status: 'restored' } : recovery,
+    recentMeasurements: youtubeOnly ? policy.recentMeasurements : [{
+      checkedAt: result.checkedAt,
+      trigger: result.trigger,
+      expectedCountryCode: policy.preferredCountryCode,
+      outcome,
+      wans: probes.map(googleMeasurementEvidence),
+    }, ...policy.recentMeasurements].slice(0, RECENT_MEASUREMENT_LIMIT),
   };
   await writePolicy(next);
+  if (newYoutubeDisagreement || shouldRecordGoogleLocationEvent({
+    outcome,
+    applied,
+    countryChanges,
+    previousSignature: policy.lastOutcomeSignature,
+    signature,
+  })) {
+    await recordLocationEvent(result, policy, { testMode: force }).catch((error) => {
+      console.warn(`Could not record Google routing event: ${error.message}`);
+    });
+  }
   return {
     ...result,
     nextCheckAt: next.nextCheckAt,
     lastKnownLocations,
+    recovery: next.recovery,
+    lastAppliedWan: next.lastAppliedWan,
+    youtubeRecoveryRequired: next.youtubeRecoveryRequired,
     configured: true,
     enabled: next.enabled,
   };

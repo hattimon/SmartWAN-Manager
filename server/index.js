@@ -49,9 +49,13 @@ import {
 } from './aiProviderStore.js';
 import {
   buildGoogleLocationPublicStatus,
+  confirmGoogleRegionalization,
+  geoIpReaderAuthorized,
+  googleLocationEvidenceSnapshot,
   loadGoogleLocationPolicy,
   runGoogleLocationPolicy,
   saveGoogleLocationPolicy,
+  setGeoIpReaderAccess,
 } from './googleLocationPolicy.js';
 import {
   loadCloudflareDdnsConfig,
@@ -93,6 +97,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const app = express();
 const port = Number(process.env.PORT || 8080);
+const { version: panelVersion } = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const SESSION_COOKIE = 'smartwan_panel_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const PUBLIC_MAP_CACHE_MS = 60_000;
@@ -486,6 +491,18 @@ function scheduleGoogleLocationPolicy(delay = 15_000) {
   googleLocationPolicyTimer.unref?.();
 }
 
+async function checkYoutubeRegionalization({ initial = false } = {}) {
+  const result = await serializedRouterRead(async () => {
+    if (initial) {
+      const policy = await loadGoogleLocationPolicy();
+      if (!policy.enabled || !policy.configured || policy.youtubeRegion) return null;
+    }
+    return runGoogleLocationPolicy(await routerSettings(), { youtubeOnly: true });
+  });
+  if (result?.applied) publicMapCache.expiresAt = 0;
+  return result;
+}
+
 async function currentPublicState() {
   if (publicMapCache.state && publicMapCache.expiresAt > Date.now()) return publicMapCache;
 
@@ -777,7 +794,23 @@ async function readCurrentPanelKey() {
 app.get(
   '/api/health',
   asyncRoute(async (_req, res) => {
-    res.json({ ok: true, name: 'SmartWAN Manager' });
+    res.json({ ok: true, name: 'SmartWAN Manager', version: panelVersion });
+  }),
+);
+
+app.get(
+  '/api/integrations/geoip/google-location',
+  requireTrustedLocalRequest,
+  asyncRoute(async (req, res) => {
+    const policy = await loadGoogleLocationPolicy({ includeSecret: true });
+    const token = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(req.get('Authorization') || '')?.[1] || '';
+    res.setHeader('Cache-Control', 'no-store');
+    if (!geoIpReaderAuthorized(policy, token)) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ error: 'GeoIP Control read token required.' });
+      return;
+    }
+    res.json(googleLocationEvidenceSnapshot(policy));
   }),
 );
 
@@ -1242,9 +1275,31 @@ app.get(
 app.put(
   '/api/router/dualwan/google-location-policy',
   asyncRoute(async (req, res) => {
-    const saved = await saveGoogleLocationPolicy(req.body || {});
+    const saved = await serializedRouterRead(() => saveGoogleLocationPolicy(req.body || {}));
     scheduleGoogleLocationPolicy(saved.enabled ? 2_000 : 60_000);
     res.json(saved);
+  }),
+);
+
+app.post(
+  '/api/router/dualwan/google-location-policy/confirm-regionalization',
+  asyncRoute(async (req, res) => {
+    const username = authenticatedUser(req, await loadSettings());
+    const saved = await serializedRouterRead(() => confirmGoogleRegionalization(req.body, username));
+    res.json(saved);
+  }),
+);
+
+app.post(
+  '/api/router/dualwan/google-location-policy/geoip-reader',
+  asyncRoute(async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Specify whether GeoIP Control access is enabled.' });
+      return;
+    }
+    const result = await serializedRouterRead(() => setGeoIpReaderAccess(req.body.enabled));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(result);
   }),
 );
 
@@ -1261,6 +1316,13 @@ app.post(
     const result = await googleLocationPolicyPromise;
     if (result?.applied) publicMapCache.expiresAt = 0;
     res.json(result);
+  }),
+);
+
+app.post(
+  '/api/router/dualwan/google-location-policy/check-youtube',
+  asyncRoute(async (_req, res) => {
+    res.json(await checkYoutubeRegionalization());
   }),
 );
 
@@ -1622,6 +1684,12 @@ app.listen(port, '0.0.0.0', () => {
   void initializeTailscaleAccess();
   scheduleRouterEventSync();
   scheduleGoogleLocationPolicy();
+  // Give the existing service and its health checks time to settle on upgrade.
+  setTimeout(() => {
+    void checkYoutubeRegionalization({ initial: true }).catch((error) => {
+      console.warn(`Initial YouTube region check deferred: ${error.message}`);
+    });
+  }, 60_000).unref();
   scheduleCloudflareDdns(5_000);
 });
 

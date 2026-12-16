@@ -6641,6 +6641,33 @@ h3 {
   grid-column: span 2;
 }
 
+.google-location-recovery,
+.google-location-verification {
+  display: grid;
+  min-width: 0;
+  gap: 9px;
+}
+
+.google-location-recovery small,
+.google-location-verification small {
+  color: var(--muted);
+}
+
+.google-location-verification {
+  margin: 0;
+  border: 1px solid #36545d;
+  border-radius: 9px;
+}
+
+.google-location-verification > label {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 400px;
+}
+
+.google-location-instructions code {
+  overflow-wrap: anywhere;
+}
+
 .google-location-source-picker {
   grid-column: span 2;
   min-width: 0;

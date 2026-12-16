@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import { DATA_DIR } from './configStore.js';
 
@@ -7,7 +8,8 @@ const DDNS_FILE = path.join(DATA_DIR, 'cloudflare-ddns.json');
 const PUBLIC_STATE_FILE = path.join(DATA_DIR, 'public-network-state.json');
 const TRUSTED_SOURCE = /^(?:nvram:|curl-source:|wget-bind:|wget-default:|nslookup:|panel:default-route|panel:google-policy)/;
 
-function isPublicIpv4(ip) {
+export function isPublicIpv4(ip) {
+  if (!isIPv4(String(ip || ''))) return false;
   const parts = String(ip || '').split('.').map(Number);
   if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
   const [a, b] = parts;
@@ -145,6 +147,10 @@ async function migrateLegacyHistory() {
 async function loadHistory() {
   const stored = await readJson(HISTORY_FILE);
   return stored ? normalizeHistory(stored) : migrateLegacyHistory();
+}
+
+export async function readWanPublicIpEvidence() {
+  return normalizeHistory(await readJson(HISTORY_FILE)).wans;
 }
 
 async function saveHistory(history) {

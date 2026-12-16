@@ -1,5 +1,6 @@
 services:
   smartwan-manager:
+    image: ${SMARTWAN_IMAGE:-ghcr.io/hattimon/smartwan-manager:latest}
     build: .
     container_name: smartwan-manager
     init: true

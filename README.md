@@ -298,7 +298,12 @@ Back up the volume and protect it as a credential store.
 
 ### Operations
 
-For optional graphical management of this container and other Docker hosts—locally or remotely—see [hattimon/DCC](https://github.com/hattimon/DCC).
+The published image is `ghcr.io/hattimon/smartwan-manager:latest`. [DCC Container Updater](https://github.com/hattimon/DCC/tree/main/apps/container-updater) checks this tag for a new image. For Compose installations, grant DCC read-only access to the existing project's Compose files.
+
+**Upgrade from the older source-built image.** Keep the existing deployment and its volume mounted at `/data`.
+
+- **Existing Compose project.** Run the update commands below in the same checkout. Keep any project name, custom Compose files, and Tailscale override used for the original installation.
+- **Standalone container installed from the DCC catalog.** Pull the published image, then use DCC to edit and recreate the existing container with that image. Preserve the existing `/data` mount, ports, environment, and network settings. Future updates can use the regular DCC Update action.
 
 ```sh
 # status
@@ -309,7 +314,8 @@ docker compose logs -f smartwan-manager
 
 # update
 git pull --ff-only
-docker compose up -d --build
+docker compose pull smartwan-manager
+docker compose up -d --no-deps --no-build smartwan-manager
 
 # stop without deleting data
 docker compose down
@@ -318,7 +324,7 @@ docker compose down
 docker compose up -d
 ```
 
-Do not use `docker compose down -v` unless the panel data volume is intentionally being deleted.
+The installed version is reported by `/api/health`. Keep the original data volume when recreating or rolling back the panel.
 
 ### Development and verification
 
@@ -580,7 +586,12 @@ Router przechowuje konfigurację, presety, skrypty, hooki i aktywny stan routing
 
 Wolumin `smartwan-data` przechowuje logowanie panelu, ustawienia połączenia, opcjonalne dane uwierzytelniające, prywatny klucz SSH, backupy, preferencje, grupy reguł, opcjonalne klucze/tokeny usług, profile VPN, notatki Aurelki i trwałą historię WAN. Traktuj go jak magazyn poświadczeń i wykonuj jego backup.
 
-Do opcjonalnego graficznego zarządzania tym kontenerem oraz innymi hostami Docker — lokalnie i zdalnie — możesz użyć [hattimon/DCC](https://github.com/hattimon/DCC).
+Publiczny obraz panelu to `ghcr.io/hattimon/smartwan-manager:latest`. [DCC Container Updater](https://github.com/hattimon/DCC/tree/main/apps/container-updater) sprawdza ten tag w poszukiwaniu nowego obrazu. Przy instalacji Compose udostępnij DCC istniejące pliki projektu w trybie tylko do odczytu.
+
+**Przejście ze starszego obrazu budowanego lokalnie.** Użyj istniejącej instalacji i zachowaj wolumin montowany pod `/data`.
+
+- **Projekt Compose.** Wykonaj polecenia aktualizacji poniżej w tym samym katalogu. Zachowaj dotychczasową nazwę projektu, własne pliki Compose i ewentualny plik Tailscale użyty przy instalacji.
+- **Samodzielny kontener z katalogu DCC.** Pobierz publiczny obraz i w DCC odtwórz istniejący kontener z tym obrazem. Zachowaj dotychczasowy wolumin pod `/data`, porty, zmienne środowiskowe i ustawienia sieci. Kolejne wydania wykryje zwykła funkcja Update w DCC.
 
 ```sh
 # stan
@@ -591,10 +602,11 @@ docker compose logs -f smartwan-manager
 
 # aktualizacja
 git pull --ff-only
-docker compose up -d --build
+docker compose pull smartwan-manager
+docker compose up -d --no-deps --no-build smartwan-manager
 
 # zatrzymanie bez kasowania danych
 docker compose down
 ```
 
-Nie używaj `docker compose down -v`, chyba że świadomie chcesz usunąć wolumin z danymi panelu.
+Zainstalowaną wersję zwraca `/api/health`. Przy odtwarzaniu lub cofaniu wersji panelu użyj dotychczasowego wolumenu z danymi.
